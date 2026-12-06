@@ -2,6 +2,15 @@ name: Build and Push Docker Image
 
 on:
   workflow_call:
+    inputs:
+      cloud-run-service:
+        description: Cloud Run service that runs the image, deployed on pushes to the default branch; empty to only publish the image.
+        type: string
+        default: ""
+      cloud-run-region:
+        description: Region of the Cloud Run service.
+        type: string
+        default: us-central1
 
 permissions:
   contents: read
@@ -17,6 +26,8 @@ jobs:
   publish:
     name: Build and push
     runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.ref }}
 
     steps:
       - name: Checkout
@@ -49,9 +60,44 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Record the pushed image
+        id: image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "ref=${REGISTRY_LOCATION}-docker.pkg.dev/${PROJECT_ID}/${REGISTRY_REPOSITORY}/${IMAGE_NAME}@${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy to Cloud Run
+    needs: publish
+    if: inputs.cloud-run-service != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cloud-run-${{ inputs.cloud-run-service }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: github-deployer@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      # Pinning the digest deploys exactly the image this run pushed; the command waits for the new
+      # revision and fails if it does not start, leaving the traffic on the previous one.
+      - name: Deploy the pushed image
+        env:
+          SERVICE: ${{ inputs.cloud-run-service }}
+          REGION: ${{ inputs.cloud-run-region }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: gcloud run services update "$SERVICE" --region="$REGION" --project="$PROJECT_ID" --image="$IMAGE" --quiet
